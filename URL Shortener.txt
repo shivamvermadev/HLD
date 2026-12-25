@@ -1,0 +1,758 @@
+
+URL Shortener — Complete System Design Interview Guide
+URL shortening is one of the most popular Low-Level + High-Level System Design interview questions, especially for backend engineers.
+Examples of URL shortening services include:
+* Bitly  
+* TinyURL  
+* Short.io  
+The idea is simple: take a long URL and generate a short URL that redirects users to the original destination.
+For example:
+Original URL
+https://example.com/products/electronics/mobile/iphone-17-pro?campaign=summer2026&source=email
+URL shortening service
+Short URL
+https://sho.rt/aB91xK
+
+When someone clicks the short URL:
+sho.rt/aB91xK → Lookup original URL → HTTP redirect → Original destination
+Let's design this as if an interviewer asks:
+"Design a URL shortening service like Bitly."
+We'll cover requirements, APIs, database design, architecture, key generation, scaling, caching, concurrency, and trade-offs.
+
+1. Understand the functional requirements
+Before jumping into architecture, clarify what the system should do.
+Functional requirements
+1. A user should be able to submit a long URL and receive a short URL.  
+2. When someone accesses the short URL, they should be redirected to the original URL.  
+3. Users should optionally be able to provide a custom alias.  
+4. Users should optionally be able to configure expiration.  
+5. The system should track the number of clicks.  
+6. Invalid or expired short URLs should return appropriate errors.  
+Non-functional requirements
+These are particularly important in interviews.
+Requirement	Explanation
+High availability	Short URLs should be accessible most of the time
+Low latency	Redirects should be extremely fast
+Scalability	Support millions or billions of URLs
+Uniqueness	Every short code must map to only one destination
+Durability	Mappings should not be lost
+Consistency	Newly created mappings should be available for redirects
+Security	Prevent malicious URLs and abuse
+Important interview observation: URL shortening systems generally have significantly more reads than writes.
+A user creates a short URL once, but that URL might be clicked thousands or millions of times.
+This read-heavy characteristic will influence our architecture.
+2. Estimate the scale (capacity planning)
+Interviewers often expect rough calculations before designing the architecture.
+Let's make some assumptions.
+Suppose:
+* 100 million new URLs are created per month.  
+* 10 billion redirects happen per month.  
+* Each URL mapping occupies approximately 500 bytes of storage.  
+* We retain mappings for 5 years.  
+A. Write traffic
+100 million URLs per month.
+Average writes per second:
+\[ \frac{100,000,000}{30 \times 24 \times 3600} \]
+\[ \approx 38.6 \text{ writes/sec} \]
+B. Read traffic
+10 billion redirects per month.
+\[ \frac{10,000,000,000}{30 \times 24 \times 3600} \]
+\[ \approx 3858 \text{ reads/sec} \]
+This is average traffic.
+In reality, traffic spikes can be much higher. We might design for 10x or 20x average traffic depending on the service's requirements.
+C. Read-to-write ratio
+\[ \frac{10,000,000,000}{100,000,000}=100 \]
+So:
+Read-to-write ratio = 100:1
+This tells us that caching will be extremely important.
+D. Storage estimation
+Five years of URL creation:
+\[ 100M \times 12 \times 5 = 6B \]
+At 500 bytes per mapping:
+\[ 6B \times 500 = 3TB \]
+Estimated system capacity
+100M
+New URLs/month
+10B
+Redirects/month
+3.86K
+Average reads/sec
+3 TB
+Five-year mapping storage
+Illustrative assumptions, excluding indexes, replicas, analytics, and operational overhead.
+
+3. API design
+We need two primary APIs.
+API 1: Create short URL
+POST /api/v1/urls
+Content-Type: application/json
+Request:
+{
+  "longUrl": "https://example.com/products/123",
+  "customAlias": "myproduct",
+  "expirationDate": "2027-01-01T00:00:00Z"
+}
+Response:
+{
+  "shortUrl": "https://sho.rt/myproduct",
+  "shortCode": "myproduct",
+  "longUrl": "https://example.com/products/123",
+  "expirationDate": "2027-01-01T00:00:00Z"
+}
+Custom alias and expiration should be optional.
+API 2: Redirect
+GET /{shortCode}
+Example:
+GET /aB91xK
+Response:
+HTTP/1.1 302 Found
+Location: https://example.com/products/123
+The browser automatically redirects the user to the original URL.
+Why 302 instead of 301?
+This is a common interview question.
+301 Moved Permanently	302 Found
+Permanent redirect	Temporary redirect
+Browser may cache aggressively	Generally more flexible for dynamic redirects
+Analytics tracking may be bypassed by cached redirects	Better suited for click tracking
+Harder to change destination behavior for cached clients	Easier to change destination
+For a URL shortener, 302 is a common default because we often want to track clicks and retain the ability to change the destination.
+There are also 307 and 308 redirects, which preserve the HTTP method. For a typical browser-based URL shortener using GET, 302 is usually sufficient.
+
+4. High-level architecture
+Now let's design the actual system.
+URL Shortener Architecture
+￼
+
+Client / Browser
+Create URL or click short URL
+
+Load Balancer / API Gateway
+Routing, rate limiting, authentication
+
+URL Creation Service
+Generate short codeSave mapping
+Redirect Service
+Resolve short codeReturn redirect
+
+Redis Cache
+shortCode → longURL
+
+Persistent Database
+URL mappings, expiration, ownership, metadata
+
+Message Queue → Analytics Service
+Click events, counters, reporting
+Let's understand the responsibility of each component.
+Component	Responsibility
+API Gateway	Route requests, rate limiting
+Creation Service	Generate unique short codes
+Redirect Service	Resolve codes and redirect
+Redis	Cache frequently accessed mappings
+Database	Persist URL mappings
+Message Queue	Buffer click events
+Analytics Service	Process click statistics
+The creation and redirect services can be independently scaled because their workloads are different.
+For example, if redirect traffic increases significantly, we can add more redirect service instances without scaling the creation service.
+
+5. Database design
+We need a table to store the relationship between short URLs and original URLs.
+A relational database design could look like this:
+URL_MAPPING table
+CREATE TABLE url_mapping (
+    id BIGINT PRIMARY KEY,
+    short_code VARCHAR(20) NOT NULL,
+    long_url TEXT NOT NULL,
+    user_id BIGINT,
+    created_at TIMESTAMP NOT NULL,
+    expiration_at TIMESTAMP,
+    is_active BOOLEAN DEFAULT TRUE,
+
+    UNIQUE (short_code)
+);
+Example records:
+id	short_code	long_url
+1001	aB91xK	example.com/products/123
+1002	xY72pQ	google.com
+1003	mN82zR	amazon.com
+The most important constraint is:
+UNIQUE (short_code)
+Why?
+Because two different URLs must never be assigned the same active short code.
+We should also create an index:
+CREATE UNIQUE INDEX idx_short_code
+ON url_mapping(short_code);
+This makes lookups efficient.
+A typical lookup becomes:
+SELECT long_url, expiration_at, is_active
+FROM url_mapping
+WHERE short_code = 'aB91xK';
+Should we use SQL or NoSQL?
+Both are valid options.
+SQL	NoSQL
+MySQL / PostgreSQL	DynamoDB / Cassandra
+Unique constraints are convenient	Horizontal scaling options
+Strong transactional guarantees	High-throughput distributed workloads
+Familiar relational model	Flexible partitioning
+For an initial implementation, PostgreSQL or MySQL is a perfectly reasonable choice.
+At very large scale, a distributed key-value store is attractive because the dominant operation is:
+shortCode → longURL
+This is a simple key-value lookup.
+Interview tip: Don't automatically choose NoSQL just because the system needs to scale. Explain the access pattern, consistency requirements, and operational trade-offs.
+
+6. The most important design decision: How do we generate the short code?
+This is probably the most interesting part of the entire problem.
+Suppose we have this long URL:
+https://example.com/products/123456
+We need a short code:
+aB91xK
+How do we generate it?
+There are three popular approaches.
+Approach 1: Auto-increment ID + Base62 encoding
+This is a very common interview solution.
+First, generate a unique numeric ID:
+ID = 1001
+Then convert that ID into Base62.
+Why Base62?
+Because it uses:
+* 0–9 (10 characters)  
+* a–z (26 characters)  
+* A–Z (26 characters)  
+Total:
+\[ 10+26+26=62 \]
+The character set is:
+0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
+Now convert the numeric ID to Base62.
+The resulting string becomes the short code.
+For example:
+Numeric ID = 1001
+
+Base62(1001) = gH
+The exact output depends on the chosen alphabet ordering.
+The URL becomes:
+https://sho.rt/gH
+How does Base62 work?
+It's similar to converting decimal numbers into binary or hexadecimal.
+For example, decimal 125 converted to Base62:
+\[ 125 = 2 \times 62 + 1 \]
+So its Base62 representation is:
+21
+Because:
+\[ 2 \times 62^1 + 1 \times 62^0 = 125 \]
+Here is a simple Java implementation:
+public class Base62Encoder {
+
+    private static final String CHARACTERS =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    public static String encode(long number) {
+
+        if (number == 0) {
+            return "0";
+        }
+
+        StringBuilder result = new StringBuilder();
+
+        while (number > 0) {
+
+            int remainder = (int) (number % 62);
+
+            result.append(CHARACTERS.charAt(remainder));
+
+            number = number / 62;
+        }
+
+        return result.reverse().toString();
+    }
+}
+Usage:
+String shortCode = Base62Encoder.encode(1001);
+System.out.println(shortCode);
+Advantages
+* Very simple.  
+* Guaranteed uniqueness if numeric IDs are unique.  
+* No collision handling needed for the encoding itself.  
+* Efficient to generate and decode.  
+Disadvantages
+* Sequential IDs can be predictable.  
+* A centralized auto-increment database may become a bottleneck.  
+* Attackers may enumerate short codes.  
+One important point: Base62 encoding does not itself create uniqueness. It only transforms a unique number into a shorter representation.
+Approach 2: Random string generation
+We can generate a random 6-character or 7-character code.
+Example:
+aB91xK
+pQ82Lm
+zR73Nc
+Java example:
+import java.security.SecureRandom;
+
+public class RandomCodeGenerator {
+
+    private static final String CHARACTERS =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    private static final SecureRandom RANDOM =
+        new SecureRandom();
+
+    public static String generate(int length) {
+
+        StringBuilder code = new StringBuilder();
+
+        for (int i = 0; i < length; i++) {
+
+            int index = RANDOM.nextInt(CHARACTERS.length());
+
+            code.append(CHARACTERS.charAt(index));
+        }
+
+        return code.toString();
+    }
+}
+But here's an important question:
+What happens if two requests generate the same random string?
+Example:
+Request 1 → aB91xK
+Request 2 → aB91xK
+This is a collision.
+We need collision handling:
+1. Generate a random code.  
+2. Attempt to insert the mapping into the database.  
+3. Database checks the unique constraint.  
+4. If insertion succeeds, return the code.  
+5. If a duplicate-key exception occurs, generate another code and retry.  
+Never rely on checking whether a code exists before inserting it:
+Check code → Doesn't exist
+Another request inserts the same code
+First request inserts the same code
+This is a classic race condition.
+The database unique constraint is the final authority.
+How many possible combinations exist?
+For 6 characters:
+\[ 62^6 = 56,800,235,584 \]
+Approximately 56.8 billion combinations.
+For 7 characters:
+\[ 62^7 \approx 3.52 \text{ trillion} \]
+For 8 characters:
+\[ 62^8 \approx 218.3 \text{ trillion} \]
+But remember: a large namespace does not eliminate collisions.
+The birthday paradox means collisions become increasingly likely as the number of generated codes grows.
+For example, with a uniformly random 6-character code space, after approximately 250,000 generated codes, the probability of at least one collision is around 50%.
+This is why collision handling is mandatory.
+Approach 3: Distributed ID generator (Snowflake) + Base62
+This connects directly to our previous discussion about Snowflake IDs.
+Instead of relying on a database auto-increment counter, use a Snowflake ID generator.
+The flow:
+Request arrives
+     |
+     v
+Generate Snowflake ID
+     |
+     v
+Convert ID to Base62
+     |
+     v
+Get short code
+     |
+     v
+Store mapping in database
+     |
+     v
+Return short URL
+For example:
+Snowflake ID:
+1987654321098765432
+
+Base62:
+8Fh2KpLm
+
+Short URL:
+https://sho.rt/8Fh2KpLm
+Advantages
+* Distributed ID generation.  
+* No central database call just to allocate an ID.  
+* Unique IDs if worker allocation and clock handling are correct.  
+* Base62 makes the representation shorter.  
+Disadvantages
+* Worker ID allocation must be managed.  
+* Clock rollback must be handled.  
+* IDs are not unpredictable.  
+* Generated codes may reveal approximate creation time and ordering.  
+Which approach should you choose?
+Approach	Best suited for
+Auto-increment + Base62	Simple, centralized system
+Random code + collision retry	Decentralized code generation
+Snowflake + Base62	Distributed, high-throughput generation
+My interview recommendation: start with auto-increment + Base62 for the simplest design. Then explain how you would replace the ID allocation mechanism with Snowflake when the centralized write path becomes a bottleneck.
+
+7. Redirect flow — The most performance-critical operation
+Now let's understand what happens when someone clicks:
+https://sho.rt/aB91xK
+The redirect service needs to find the original URL as quickly as possible.
+The flow is:
+User clicks short URL
+GET /aB91xK
+
+Redirect Service
+Extract short code
+
+Check Redis Cache
+Cache hit
+Return cached URL
+Cache miss
+Query database
+
+Validate mapping
+Check existence, active status and expiration
+
+Return HTTP redirect
+Location: original URL
+
+Publish click event asynchronously
+Analytics and click tracking
+Why Redis?
+Imagine one short URL is shared on social media and receives one million clicks.
+Without caching:
+1 million requests
+       |
+       v
+1 million database lookups
+This could put unnecessary load on the database.
+With Redis:
+1 million requests
+       |
+       v
+Redis cache
+       |
+       v
+Database queried only on cache miss
+Redis stores:
+Key: aB91xK
+Value: https://example.com/products/123
+Example:
+String longUrl = redisTemplate.opsForValue()
+        .get(shortCode);
+
+if (longUrl == null) {
+
+    longUrl = repository.findLongUrl(shortCode);
+
+    if (longUrl != null) {
+        redisTemplate.opsForValue()
+                .set(shortCode, longUrl, Duration.ofHours(1));
+    }
+}
+
+return longUrl;
+This is a simplified cache-aside implementation. Production code should also handle missing URLs, expiry, inactive mappings, and cache/database failures.
+What is cache-aside?
+Cache-aside means:
+1. Application checks cache.  
+2. If data exists, return it.  
+3. If data doesn't exist, query database.  
+4. Store the result in cache.  
+5. Return the result.  
+This is one of the most commonly discussed caching strategies in interviews.
+What about cache stampede?
+Suppose a popular key expires from Redis.
+At the same moment, 10,000 requests arrive.
+All 10,000 requests see a cache miss and query the database.
+This is called a cache stampede or thundering herd problem.
+Possible solutions:
+* Request coalescing / single-flight loading.  
+* Distributed locks for expensive cache fills.  
+* TTL jitter.  
+* Refresh popular keys before expiration.  
+
+8. Click tracking and analytics
+An interviewer may ask:
+"How would you track how many times a short URL was clicked?"
+The simplest approach is to maintain a click counter in the URL mapping table.
+UPDATE url_mapping
+SET click_count = click_count + 1
+WHERE short_code = 'aB91xK';
+But there is a problem.
+Imagine a popular URL receives 100,000 clicks per second.
+Updating the same database row for every click creates a write bottleneck and row contention.
+Better approach: Asynchronous event processing
+Instead of updating the database directly for every click:
+1. Redirect service generates a click event.  
+2. Publish the event to Kafka or another message broker.  
+3. Return the redirect response without waiting for analytics processing.  
+4. Analytics consumers aggregate click events.  
+5. Periodically persist aggregated counters.  
+Example event:
+{
+  "shortCode": "aB91xK",
+  "timestamp": "2026-10-31T12:30:00Z",
+  "country": "India",
+  "device": "Mobile",
+  "referrer": "google.com"
+}
+Architecture:
+Redirect Service
+
+Kafka / Message Queue
+Buffer click events
+
+Analytics Consumer
+Aggregate clicks by short code, time, device, region
+
+Analytics Database
+Aggregated reports and metrics
+Why Kafka instead of direct database updates?
+Direct DB update	Kafka-based processing
+Every click writes to DB	Events are buffered
+High write contention	Consumers process independently
+Database is tightly coupled to redirects	Analytics is decoupled
+Analytics failure can affect redirect latency	Analytics can recover from queued events
+One subtle point: publishing to Kafka synchronously can still affect redirect latency. A production design needs an explicit reliability/latency trade-off, such as a highly available producer, bounded send time, and monitoring of dropped or delayed events.
+Is click tracking accurate?
+Not necessarily.
+A click can be generated by:
+* Real users.  
+* Search engine crawlers.  
+* Link preview bots.  
+* Security scanners.  
+* Automated scripts.  
+Therefore, raw clicks and unique human clicks are different metrics.
+For unique clicks, you might use a combination of user/session identifiers, IP-derived signals, and time windows, while considering privacy requirements.
+
+9. Database scaling and sharding
+Now imagine the system has grown to billions of short URLs.
+A single database might become insufficient.
+We need to distribute the data.
+Option 1: Hash-based sharding
+Take the short code and calculate a hash.
+shortCode = aB91xK
+
+hash(shortCode) % 4 = 2
+So this URL belongs to database shard 2.
+Example:
+Shard	Stored mappings
+Shard 0	Hash result 0
+Shard 1	Hash result 1
+Shard 2	Hash result 2
+Shard 3	Hash result 3
+Advantages:
+* Relatively even data distribution.  
+* Simple routing logic.  
+* Lookup requests can identify their shard.  
+Disadvantages:
+* Adding or removing shards may require extensive data redistribution with simple modulo hashing.  
+* Cross-shard queries are difficult.  
+Consistent hashing or a partition map can reduce redistribution when scaling.
+Option 2: Range-based sharding
+For example:
+Shard 1 → IDs 1 to 1 billion
+Shard 2 → IDs 1 billion to 2 billion
+Shard 3 → IDs 2 billion to 3 billion
+Advantages:
+* Easy to understand.  
+* Range queries are easier.  
+Disadvantages:
+* New writes can concentrate on the newest shard.  
+* Hotspots can develop.  
+Which would you choose?
+For a URL shortener, I would generally start with hash-based sharding on shortCode because the dominant operation is exact lookup by short code.
+
+10. Important edge cases and failure scenarios
+This section is especially valuable in senior-level interviews.
+Scenario	What should happen?
+Invalid short code	Return 404
+Expired URL	Return 410 Gone or a suitable expired-link page
+URL is deactivated	Reject redirect
+Custom alias already exists	Return 409 Conflict
+Database unavailable	Return controlled 503 or use valid cached data
+Redis unavailable	Fall back to database, with load protection
+Duplicate random code	Retry after unique-constraint violation
+Malicious destination URL	Reject or flag during creation
+Extremely popular URL	Cache and protect against hot keys
+A. What if the database is unavailable?
+If Redis contains the mapping, we can potentially continue redirecting cached URLs.
+But what if the mapping is not cached?
+Then we cannot reliably resolve it.
+We should return a controlled service-unavailable response rather than redirecting to an unknown destination.
+B. What if Redis goes down?
+We can fall back to the database.
+However, if redirect traffic is high, this can suddenly overload the database.
+Possible protections:
+* Circuit breakers.  
+* Request throttling.  
+* Database connection limits.  
+* Fallback concurrency limits.  
+* Replicas for read traffic.  
+C. What if the user submits a malicious URL?
+For example:
+https://malicious-site.example
+URL shorteners can hide the destination and are often abused for phishing.
+Security measures include:
+* Validate URL syntax.  
+* Allow only HTTP and HTTPS schemes.  
+* Block internal/private network destinations where server-side URL fetching occurs.  
+* Integrate threat intelligence or malicious-domain detection.  
+* Rate-limit URL creation.  
+* Support abuse reporting and takedown.  
+* Avoid open redirect vulnerabilities in unrelated application routes.  
+Also consider SSRF if the service performs URL previews, metadata extraction, or link scanning. The redirect operation itself should not fetch the destination server-side.
+
+11. Important interview trade-offs
+These are the questions that distinguish a basic design from a strong system design answer.
+Interview question	Strong answer
+Why Base62?	Compact representation using 62 characters
+Why not Base64?	Base64 includes URL-sensitive characters such as +, /, and padding =
+Why Redis?	Read-heavy workload and low-latency lookup
+Why Kafka?	Decouples analytics from redirect processing
+Why 302?	Flexible redirects and better control over caching
+Why unique DB constraint?	Prevents concurrent duplicate mappings
+Why Snowflake?	Distributed ID generation without centralized per-request allocation
+Why hash sharding?	Efficient exact-key lookup and relatively balanced distribution
+Why async analytics?	Prevents analytics writes from slowing redirects
+Why not update click count on every request?	High contention on popular URL records
+12. Low-level design: Spring Boot implementation
+Since the system design is easier to understand when connected to backend implementation, let's consider a simple Spring Boot structure.
+url-shortener/
+│
+├── controller/
+│   └── UrlController.java
+│
+├── service/
+│   ├── UrlCreationService.java
+│   └── UrlRedirectService.java
+│
+├── repository/
+│   └── UrlRepository.java
+│
+├── entity/
+│   └── UrlMapping.java
+│
+├── generator/
+│   ├── SnowflakeIdGenerator.java
+│   └── Base62Encoder.java
+│
+├── cache/
+│   └── UrlCacheService.java
+│
+└── analytics/
+    └── ClickEventProducer.java
+URL creation service
+@Service
+public class UrlCreationService {
+
+    private final UrlRepository repository;
+    private final SnowflakeIdGenerator generator;
+
+    public UrlCreationService(
+            UrlRepository repository,
+            SnowflakeIdGenerator generator) {
+
+        this.repository = repository;
+        this.generator = generator;
+    }
+
+    public String createShortUrl(String longUrl) {
+
+        validateUrl(longUrl);
+
+        long id = generator.nextId();
+
+        String shortCode = Base62Encoder.encode(id);
+
+        UrlMapping mapping = new UrlMapping();
+
+        mapping.setShortCode(shortCode);
+        mapping.setLongUrl(longUrl);
+        mapping.setCreatedAt(Instant.now());
+
+        repository.save(mapping);
+
+        return "https://sho.rt/" + shortCode;
+    }
+
+    private void validateUrl(String url) {
+        // Validate scheme, syntax and policy.
+    }
+}
+Redirect service
+@Service
+public class UrlRedirectService {
+
+    private final UrlRepository repository;
+    private final UrlCacheService cacheService;
+
+    public UrlRedirectService(
+            UrlRepository repository,
+            UrlCacheService cacheService) {
+
+        this.repository = repository;
+        this.cacheService = cacheService;
+    }
+
+    public String getOriginalUrl(String shortCode) {
+
+        String longUrl = cacheService.get(shortCode);
+
+        if (longUrl != null) {
+            return longUrl;
+        }
+
+        UrlMapping mapping = repository
+                .findByShortCode(shortCode)
+                .orElseThrow(() ->
+                    new RuntimeException("URL not found"));
+
+        if (!mapping.isActive()) {
+            throw new RuntimeException("URL inactive");
+        }
+
+        if (mapping.getExpirationAt() != null &&
+            mapping.getExpirationAt().isBefore(Instant.now())) {
+            throw new RuntimeException("URL expired");
+        }
+
+        cacheService.put(shortCode, mapping.getLongUrl());
+
+        return mapping.getLongUrl();
+    }
+}
+These snippets illustrate the core logic, not a complete production implementation. The controller should translate the result into an HTTP redirect response, and the cache must respect expiration and deactivation.
+
+13. Commonly asked system design interview questions
+Here are 15 questions I would prepare before attending a URL shortener system design interview.
+Interview revision cards
+0/15 reviewed
+1. Why do we need Base62 encoding?2. How do you guarantee short-code uniqueness?3. How do you handle concurrent URL creation?4. What happens if two requests generate the same random code?5. Why use Redis?6. What is cache-aside?7. Why use Kafka?8. How do you handle a hot URL?9. How do you expire URLs?10. How do you scale the database?11. Why use 302 instead of 301?12. Can we use UUID?13. How does Snowflake help?14. How do you prevent phishing?15. What happens if Redis goes down?
+14. How to approach this question in an actual interview
+If you get 45 minutes to design a URL shortener, I recommend this sequence:
+Time	What to cover
+0–5 min	Requirements and assumptions
+5–10 min	Traffic and storage estimation
+10–15 min	APIs and database schema
+15–25 min	Architecture and short-code generation
+25–35 min	Redis, Kafka, scaling and sharding
+35–45 min	Failure scenarios, security and trade-offs
+Don't spend 20 minutes explaining Base62. The interviewer is more interested in how you make the entire system scalable, reliable, and consistent.
+15. Final mental model
+URL Shortener in one picture
+URL creation
+Long URL
+
+Snowflake / Auto-increment / Random ID
+
+Base62 encoding
+
+Save shortCode → longURL in DB
+
+URL redirection
+User clicks short URL
+
+Redis → Database fallback
+
+HTTP 302 redirect
+
+Async click analytics through Kafka
+One small correction to the earlier Base62 example: With the alphabet used in the Java code, decimal 1001 encodes to g9, not gH. The encoding must use the same alphabet ordering during both encoding and decoding.
+My recommendation for your preparation
+Since we've already discussed Snowflake ID generation, the next useful exercise is to connect both topics:
+Design a URL shortener using Snowflake + Base62 + Redis + MySQL + Kafka, with Spring Boot microservices.
+That combines distributed ID generation, concurrency, database design, caching, messaging, and scalability into one interview problem.
+
